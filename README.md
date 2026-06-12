@@ -61,10 +61,21 @@
 ### 环境要求
 
 - Python 3.11+
+- uv（Python 包管理工具）
 - Node.js 18+
 - PostgreSQL 15+
 - Redis 7+
-- Qdrant 1.7+
+- Milvus 2.3+
+
+### 安装 uv
+
+```bash
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# macOS/Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
 
 ### 安装步骤
 
@@ -73,19 +84,21 @@
 git clone https://github.com/Star35792/OpsMind.git
 cd OpsMind
 
-# 后端安装
-cd backend
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
-pip install -r requirements.txt
+# 创建虚拟环境并安装依赖（使用 uv）
+uv venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+uv pip install -e .
+
+# 或直接同步依赖
+uv sync
 
 # 前端安装
-cd ../frontend
+cd frontend
 npm install
 
 # 配置环境变量
 cp .env.example .env
-# 编辑 .env 文件配置数据库、Redis 等
+# 编辑 .env 文件配置 PostgreSQL、Milvus、Redis 等
 
 # 启动服务
 docker-compose up -d
@@ -113,9 +126,9 @@ docker-compose up -d
 - **框架**: FastAPI
 - **Agent**: LangGraph + LangChain
 - **数据库**: PostgreSQL
-- **向量库**: Qdrant
+- **向量库**: Milvus
 - **缓存**: Redis
-- **任务队列**: Celery
+- **包管理**: uv
 
 ### 前端
 - **框架**: Vue 3 + TypeScript

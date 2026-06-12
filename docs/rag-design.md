@@ -2,7 +2,7 @@
 
 ## 概览
 
-本文档设计 IT Manager 平台的知识库 RAG（Retrieval-Augmented Generation）系统，基于 Qdrant 向量数据库实现运维知识的智能检索和增强。
+本文档设计 OpsMind 平台的知识库 RAG（Retrieval-Augmented Generation）系统，基于 Milvus 向量数据库实现运维知识的智能检索和增强。
 
 ## 架构设计
 
@@ -14,10 +14,10 @@
                               ↓
 ┌─────────────────────────────────────────────────────────────┐
 │                    向量检索层                                │
-│          (Qdrant + Embedding Model)                         │
+│          (Milvus + Embedding Model)                         │
 │                                                              │
 │  ┌──────────────────────────────────────────────────┐      │
-│  │  Qdrant Collections                               │      │
+│  │  Milvus Collections                               │      │
 │  │  - network_config    (网络配置模板)               │      │
 │  │  - troubleshooting    (故障案例)                  │      │
 │  │  - best_practices     (最佳实践)                  │      │
@@ -635,30 +635,29 @@ class LocalEmbedding(EmbeddingModel):
         return self._dimension
 ```
 
-### 5. Qdrant 向量存储
+### 5. Milvus 向量存储
 
 ```python
-from qdrant_client import QdrantClient
-from qdrant_client.http import models
-from qdrant_client.http.models import Distance, VectorParams, PointStruct
+from pymilvus import connections, Collection, FieldSchema, CollectionSchema, DataType
 from typing import List, Optional, Dict, Any
 import uuid
 
 
-class QdrantVectorStore:
-    """Qdrant 向量存储"""
+class MilvusVectorStore:
+    """Milvus 向量存储"""
 
     def __init__(
         self,
         host: str = "localhost",
-        port: int = 6333,
-        api_key: Optional[str] = None
+        port: int = 19530,
+        alias: str = "default"
     ):
-        self.client = QdrantClient(
+        connections.connect(
+            alias=alias,
             host=host,
-            port=port,
-            api_key=api_key
+            port=port
         )
+        self.alias = alias
         self.embedding_model: Optional[EmbeddingModel] = None
 
     def set_embedding_model(self, model: EmbeddingModel):
@@ -668,19 +667,50 @@ class QdrantVectorStore:
     async def create_collection(
         self,
         collection_name: str,
-        vector_size: Optional[int] = None
+        vector_size: Optional[int] = None,
+        description: str = ""
     ):
         """创建集合"""
         if vector_size is None:
             vector_size = self.embedding_model.dimension if self.embedding_model else 1536
 
-        self.client.recreate_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(
-                size=vector_size,
-                distance=Distance.COSINE
-            )
+        # 定义字段
+        fields = [
+            FieldSchema(name="id", dtype=DataType.VARCHAR, is_primary=True, max_length=100),
+            FieldSchema(name="embedding", dtype=DataType.FLOAT_VECTOR, dim=vector_size),
+            FieldSchema(name="document_id", dtype=DataType.VARCHAR, max_length=100),
+            FieldSchema(name="content", dtype=DataType.VARCHAR, max_length=65535),
+            FieldSchema(name="chunk_index", dtype=DataType.INT64),
+            FieldSchema(name="metadata", dtype=DataType.JSON),
+        ]
+
+        # 创建 schema
+        schema = CollectionSchema(
+            fields=fields,
+            description=description,
+            enable_dynamic_field=True
         )
+
+        # 创建集合
+        collection = Collection(
+            name=collection_name,
+            schema=schema,
+            using=self.alias
+        )
+
+        # 创建索引（IVF_FLAT 索引）
+        index_params = {
+            "metric_type": "COSINE",
+            "index_type": "IVF_FLAT",
+            "params": {"nlist": 1024}
+        }
+        collection.create_index(
+            field_name="embedding",
+            index_params=index_params
+        )
+
+        # 加载集合
+        collection.load()
 
     async def add_documents(
         self,
@@ -699,26 +729,22 @@ class QdrantVectorStore:
         texts = [chunk.content for chunk in all_chunks]
         embeddings = await self.embedding_model.embed_batch(texts)
 
-        # 构建点
-        points = []
-        for chunk, embedding in zip(all_chunks, embeddings):
-            point = PointStruct(
-                id=chunk.id,
-                vector=embedding,
-                payload={
-                    "document_id": chunk.document_id,
-                    "content": chunk.content,
-                    "chunk_index": chunk.chunk_index,
-                    "metadata": chunk.metadata,
-                }
-            )
-            points.append(point)
+        # 准备插入数据
+        data = [
+            [chunk.id for chunk in all_chunks],           # id
+            embeddings,                                    # embedding
+            [chunk.document_id for chunk in all_chunks],  # document_id
+            [chunk.content for chunk in all_chunks],      # content
+            [chunk.chunk_index for chunk in all_chunks],  # chunk_index
+            [chunk.metadata for chunk in all_chunks],     # metadata
+        ]
 
-        # 批量插入
-        self.client.upsert(
-            collection_name=collection_name,
-            points=points
-        )
+        # 插入数据
+        collection = Collection(collection_name, using=self.alias)
+        collection.insert(data)
+
+        # 刷新以确保数据持久化
+        collection.flush()
 
     async def search(
         self,
@@ -734,44 +760,58 @@ class QdrantVectorStore:
         # 生成查询向量
         query_vector = await self.embedding_model.embed(query)
 
-        # 构建过滤条件
-        query_filter = None
-        if filters:
-            must_conditions = []
-            for key, value in filters.items():
-                must_conditions.append(
-                    models.FieldCondition(
-                        key=f"metadata.{key}",
-                        match=models.MatchValue(value=value)
-                    )
-                )
-            query_filter = models.Filter(must=must_conditions)
+        # 加载集合
+        collection = Collection(collection_name, using=self.alias)
+        collection.load()
 
-        # 搜索
-        results = self.client.search(
-            collection_name=collection_name,
-            query_vector=query_vector,
+        # 构建搜索参数
+        search_params = {
+            "metric_type": "COSINE",
+            "params": {"nprobe": 10}
+        }
+
+        # 构建过滤表达式
+        filter_expr = None
+        if filters:
+            # Milvus 过滤表达式
+            conditions = []
+            for key, value in filters.items():
+                if isinstance(value, str):
+                    conditions.append(f'metadata["{key}"] == "{value}"')
+                elif isinstance(value, (int, float)):
+                    conditions.append(f'metadata["{key}"] == {value}')
+                elif isinstance(value, bool):
+                    conditions.append(f'metadata["{key}"] == {str(value).lower()}')
+            filter_expr = " and ".join(conditions) if conditions else None
+
+        # 执行搜索
+        results = collection.search(
+            data=[query_vector],
+            anns_field="embedding",
+            param=search_params,
             limit=top_k,
-            query_filter=query_filter
+            expr=filter_expr,
+            output_fields=["document_id", "content", "chunk_index", "metadata"]
         )
 
         # 构建结果
         retrieval_results = []
-        for result in results:
-            chunk = DocumentChunk(
-                id=str(result.id),
-                document_id=result.payload["document_id"],
-                content=result.payload["content"],
-                chunk_index=result.payload["chunk_index"],
-                metadata=result.payload["metadata"]
-            )
+        for hits in results:
+            for hit in hits:
+                chunk = DocumentChunk(
+                    id=hit.id,
+                    document_id=hit.entity.get("document_id"),
+                    content=hit.entity.get("content"),
+                    chunk_index=hit.entity.get("chunk_index"),
+                    metadata=hit.entity.get("metadata", {})
+                )
 
-            retrieval_results.append(RetrievalResult(
-                chunk=chunk,
-                document=None,  # 需要额外查询
-                score=result.score,
-                highlights=[]
-            ))
+                retrieval_results.append(RetrievalResult(
+                    chunk=chunk,
+                    document=None,
+                    score=hit.distance,
+                    highlights=[]
+                ))
 
         return retrieval_results
 
@@ -781,20 +821,16 @@ class QdrantVectorStore:
         document_id: str
     ):
         """删除文档"""
-        # 删除该文档的所有块
-        self.client.delete(
-            collection_name=collection_name,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key="document_id",
-                            match=models.MatchValue(value=document_id)
-                        )
-                    ]
-                )
-            )
-        )
+        collection = Collection(collection_name, using=self.alias)
+
+        # 删除表达式
+        expr = f'document_id == "{document_id}"'
+
+        # 删除数据
+        collection.delete(expr)
+
+        # 刷新
+        collection.flush()
 
     async def update_document(
         self,
@@ -807,6 +843,27 @@ class QdrantVectorStore:
 
         # 添加新文档
         await self.add_documents(collection_name, [document])
+
+    async def get_collection_stats(
+        self,
+        collection_name: str
+    ) -> Dict[str, Any]:
+        """获取集合统计信息"""
+        collection = Collection(collection_name, using=self.alias)
+
+        return {
+            "name": collection_name,
+            "num_entities": collection.num_entities,
+            "description": collection.description,
+        }
+
+    async def drop_collection(
+        self,
+        collection_name: str
+    ):
+        """删除集合"""
+        collection = Collection(collection_name, using=self.alias)
+        collection.drop()
 ```
 
 ### 6. RAG 检索器
@@ -821,7 +878,7 @@ class HybridRetriever:
 
     def __init__(
         self,
-        vector_store: QdrantVectorStore,
+        vector_store: MilvusVectorStore,
         keyword_index: Optional[Any] = None
     ):
         self.vector_store = vector_store
@@ -1153,13 +1210,14 @@ COLLECTIONS = {
 async def initialize_knowledge_base():
     """初始化知识库"""
 
-    vector_store = QdrantVectorStore()
+    vector_store = MilvusVectorStore()
     embedding_model = OpenAIEmbedding()
 
     # 创建集合
     for collection_name, config in COLLECTIONS.items():
         await vector_store.create_collection(
-            collection_name=collection_name
+            collection_name=collection_name,
+            description=config["description"]
         )
 
     return KnowledgeService(vector_store, embedding_model)

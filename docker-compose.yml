@@ -1,0 +1,121 @@
+"""
+Docker Compose 配置 - OpsMind 开发环境
+"""
+
+services:
+  # PostgreSQL 数据库
+  postgres:
+    image: postgres:15-alpine
+    container_name: opsmind-postgres
+    environment:
+      POSTGRES_USER: opsmind
+      POSTGRES_PASSWORD: opsmind_password
+      POSTGRES_DB: opsmind
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - opsmind-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U opsmind"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Milvus 向量数据库
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.5
+    container_name: opsmind-etcd
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+    volumes:
+      - etcd_data:/etcd
+    command: etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    networks:
+      - opsmind-network
+
+  minio:
+    image: minio/minio:RELEASE.2023-03-20T20-01-17Z
+    container_name: opsmind-minio
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    volumes:
+      - minio_data:/minio_data
+    command: minio server /minio_data
+    networks:
+      - opsmind-network
+
+  milvus:
+    image: milvusdb/milvus:v2.3.3
+    container_name: opsmind-milvus
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    volumes:
+      - milvus_data:/var/lib/milvus
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    depends_on:
+      - etcd
+      - minio
+    networks:
+      - opsmind-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 90s
+
+  # Redis
+  redis:
+    image: redis:7-alpine
+    container_name: opsmind-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - opsmind-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # OpsMind Backend (可选 - 用于生产环境)
+  # backend:
+  #   build:
+  #     context: ./backend
+  #     dockerfile: Dockerfile
+  #   container_name: opsmind-backend
+  #   environment:
+  #     DATABASE_URL: postgresql+asyncpg://opsmind:opsmind_password@postgres:5432/opsmind
+  #     MILVUS_HOST: milvus
+  #     MILVUS_PORT: 19530
+  #     REDIS_URL: redis://redis:6379/0
+  #   ports:
+  #     - "8000:8000"
+  #   depends_on:
+  #     - postgres
+  #     - milvus
+  #     - redis
+  #   networks:
+  #     - opsmind-network
+
+networks:
+  opsmind-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  etcd_data:
+  minio_data:
+  milvus_data:
+  redis_data:
